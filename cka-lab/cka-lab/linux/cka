@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# cka - local CKA practice lab driver (kind based). Runs only inside the isolated "cka-lab" WSL distro.
+LAB=${CKA_LAB:-/opt/cka-lab}; TASKS=$LAB/tasks
+STATE=${CKA_STATE:-/root/.cka}; OUT=${CKA_OUT:-/opt/cka}
+CLUSTER=cka; CP=$CLUSTER-control-plane; W1=$CLUSTER-worker; W2=$CLUSTER-worker2
+NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
+ETCD_FLAGS="--endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key"
+LEVELS=(x Beginner Intermediate Advanced Expert)
+GREEN=$'\e[32m'; RED=$'\e[31m'; YEL=$'\e[33m'; CYN=$'\e[36m'; DIM=$'\e[2m'; BLD=$'\e[1m'; RST=$'\e[0m'
+mkdir -p "$STATE" "$OUT"
+
+die(){ echo "${RED}$*${RST}" >&2; exit 1; }
+nx(){ docker exec "$1" bash -c "$2"; }                       # run a command on a node: nx $CP "ls /etc"
+mkns(){ for n in "$@"; do kubectl create ns "$n" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; done; }
+waitdep(){ kubectl -n "$1" rollout status deploy/"$2" --timeout="${3:-150s}" >/dev/null; }
+waitpods(){ kubectl -n "$1" wait --for=condition=Ready pod --all --timeout="${2:-150s}" >/dev/null; }
+
+PASS=0; TOTAL=0
+_res(){ TOTAL=$((TOTAL+1)); if [[ $1 -eq 0 ]]; then PASS=$((PASS+1)); echo "  ${GREEN}✔${RST} $2"; else echo "  ${RED}✘${RST} $2"; fi; }
+chk(){ local d=$1; shift; "$@" >/dev/null 2>&1; _res $? "$d"; }                       # command succeeds
+eq(){  local d=$1 w=$2; shift 2; local g; g=$("$@" 2>/dev/null); [[ "$g" == "$w" ]]; _res $? "$d"; }   # output equals
+has(){ local d=$1 re=$2; shift 2; "$@" 2>/dev/null | grep -Eq -- "$re"; _res $? "$d"; }               # output matches regex
+
+tfile(){ local id; id=$(printf '%02d' "$((10#$1))" 2>/dev/null) || return 1; ls "$TASKS"/"$id"-*.sh 2>/dev/null | head -1; }
+load(){
+  local f; f=$(tfile "${1:?task number required}"); [[ -n $f ]] || die "no such task: $1"
+  unset -f t_setup t_task t_check t_solution t_clean 2>/dev/null
+  T_TITLE=; T_LEVEL=1; T_DOMAIN=; T_PTS=5; T_DISRUPT=0; T_NS=
+  source "$f"; ID=$(printf '%02d' "$((10#$1))")
+}
+need_cluster(){ kubectl get nodes >/dev/null 2>&1 || die "Cluster not reachable. Run:  cka up"; }
+
+cmd_up(){
+  for i in {1..30}; do docker info >/dev/null 2>&1 && break; systemctl start docker 2>/dev/null; sleep 2; done
+  docker info >/dev/null 2>&1 || die "Docker is not running inside the lab distro."
+  if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+    docker start $CP $W1 $W2 >/dev/null 2>&1; kind export kubeconfig --name $CLUSTER >/dev/null 2>&1
+    echo "Cluster exists - waiting for nodes..."; kubectl wait --for=condition=Ready nodes --all --timeout=240s; return
+  fi
+  echo "${CYN}Creating 3-node cluster (first run pulls images: 5-10 min)...${RST}"
+  cat > "$STATE/kind.yaml" <<Y
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+Y
+  kind create cluster --name $CLUSTER --image "$NODE_IMAGE" --config "$STATE/kind.yaml" --wait 240s || die "kind create failed"
+  kubectl wait --for=condition=Ready nodes --all --timeout=240s
+  echo "Adding metrics-server, Gateway API CRDs, etcd tools, vim on nodes..."
+  kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml >/dev/null
+  kubectl -n kube-system patch deploy metrics-server --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
+  kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.3.0/standard-install.yaml >/dev/null
+  kubectl wait --for=condition=Established crd/gatewayclasses.gateway.networking.k8s.io --timeout=90s >/dev/null
+  kubectl apply -f - >/dev/null <<Y
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: lab-gc}
+spec: {controllerName: example.com/lab-controller}
+Y
+  for b in etcdctl etcdutl; do docker cp /usr/local/bin/$b $CP:/usr/local/bin/$b; done
+  for n in $CP $W1 $W2; do (docker exec $n bash -c 'apt-get update -qq && apt-get install -y -qq vim' >/dev/null 2>&1 || true) & done; wait
+  kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' > "$STATE/Corefile.orig"
+  echo "${GREEN}Cluster ready.${RST}  Try:  cka list"
+}
+cmd_down(){ kind delete cluster --name $CLUSTER; }
+cmd_rebuild(){ cmd_down; cmd_up; }
+
+show_task(){
+  echo "${BLD}${CYN}Task $ID - $T_TITLE${RST}"
+  echo "${DIM}Level: ${LEVELS[$T_LEVEL]} | Domain: $T_DOMAIN | Points: $T_PTS | context: kind-cka (already set) | nodes: cka ssh cp|w1|w2${RST}"
+  echo; t_task; echo
+  echo "${DIM}Grade: cka check $ID   Solution (peek last!): cka solution $ID${RST}"
+}
+cmd_start(){
+  load "$1"
+  declare -F t_clean >/dev/null && t_clean >/dev/null 2>&1
+  need_cluster
+  [[ -n $T_NS ]] && kubectl delete ns $T_NS --ignore-not-found --wait=true --timeout=90s >/dev/null 2>&1
+  rm -rf "$OUT/$ID"; mkdir -p "$OUT/$ID"; rm -f "$STATE/$ID.score"
+  echo "${DIM}Preparing scenario...${RST}"
+  t_setup > "$STATE/setup.log" 2>&1 || { echo "${YEL}Setup reported errors:${RST}"; tail -15 "$STATE/setup.log"; }
+  kubectl config use-context kind-$CLUSTER >/dev/null 2>&1; date +%s > "$STATE/$ID.started"
+  show_task
+}
+cmd_clean(){ load "$1"; declare -F t_clean >/dev/null && t_clean >/dev/null 2>&1; need_cluster; [[ -n $T_NS ]] && kubectl delete ns $T_NS --ignore-not-found --wait=false >/dev/null 2>&1; echo "cleaned task $ID"; }
+cmd_task(){ load "$1"; show_task; }
+cmd_check(){
+  load "$1"; PASS=0; TOTAL=0; echo "${BLD}Task $ID - $T_TITLE${RST}"; t_check
+  local s; s=$(awk -v p=$PASS -v t=$TOTAL -v m=$T_PTS 'BEGIN{printf "%.1f",(t?m*p/t:0)}')
+  echo "  Score: ${BLD}$s / $T_PTS${RST}"; echo "$s" > "$STATE/$ID.score"; [[ -f $STATE/$ID.started ]] || date +%s > "$STATE/$ID.started"
+}
+cmd_solution(){ load "$1"; echo "${YEL}--- solution for task $ID (try it yourself first!) ---${RST}"; t_solution; }
+cmd_list(){
+  printf "%-3s %-13s %-46s %-24s %4s  %s\n" ID LEVEL TITLE DOMAIN PTS SCORE
+  local f b sc
+  for f in "$TASKS"/*.sh; do
+    b=${f##*/}; load "${b%%-*}"; sc="-"; [[ -f $STATE/$ID.score ]] && sc="$(cat "$STATE/$ID.score")/$T_PTS"
+    printf "%-3s %-13s %-46s %-24s %4s  %s%s\n" "$ID" "${LEVELS[$T_LEVEL]}" "$T_TITLE" "$T_DOMAIN" "$T_PTS" "$sc" "$( ((T_DISRUPT)) && echo '  (breaks cluster on purpose)')"
+  done
+}
+cmd_ssh(){
+  local n; case ${1:-} in cp|control-plane|master) n=$CP;; w1|worker) n=$W1;; w2|worker2) n=$W2;; *) die "usage: cka ssh cp|w1|w2";; esac
+  exec docker exec -it "$n" bash
+}
+cmd_mock(){
+  if [[ ${1:-} == end ]]; then rm -f "$STATE/mock.list" "$STATE/mock.start"; echo "mock ended"; return; fi
+  local n=${1:-15} ids id f b
+  ids=$(for f in "$TASKS"/*.sh; do b=${f##*/}; load "${b%%-*}"; ((T_DISRUPT)) || echo "$ID"; done | shuf -n "$n" | sort)
+  echo "$ids" > "$STATE/mock.list"; : > "$OUT/mock-exam.md"
+  echo "${DIM}Preparing $n tasks (a few minutes)...${RST}"
+  for id in $ids; do cmd_start "$id" >/dev/null 2>&1; { echo "## Task $ID - $T_TITLE  [$T_PTS pts]"; t_task; echo; } >> "$OUT/mock-exam.md"; done
+  date +%s > "$STATE/mock.start"; echo $((n*8)) > "$STATE/mock.minutes"
+  echo "${GREEN}Mock exam ready.${RST} $n tasks, $((n*8)) minutes. Read the sheet:  less $OUT/mock-exam.md"
+  echo "Time left: cka timer    Grade at the end: cka grade"
+}
+cmd_timer(){
+  [[ -f $STATE/mock.start ]] || die "no mock running (cka mock)"
+  local left=$(( $(cat "$STATE/mock.minutes")*60 - ($(date +%s) - $(cat "$STATE/mock.start")) ))
+  ((left>0)) && printf "Time left: %d min %d s\n" $((left/60)) $((left%60)) || echo "${RED}Time is up!${RST}  Run: cka grade"
+}
+cmd_grade(){
+  local ids tot=0 max=0 id s pct
+  if [[ -f $STATE/mock.list && ${1:-} != all ]]; then ids=$(cat "$STATE/mock.list"); else ids=$(ls "$STATE"/*.started 2>/dev/null | sed 's#.*/##; s#\.started##'); fi
+  [[ -n $ids ]] || die "nothing to grade yet"
+  for id in $ids; do
+    load "$id"; PASS=0; TOTAL=0; t_check >/dev/null 2>&1
+    s=$(awk -v p=$PASS -v t=$TOTAL -v m=$T_PTS 'BEGIN{printf "%.1f",(t?m*p/t:0)}'); echo "$s" > "$STATE/$ID.score"
+    printf "  %s %-38s %5s / %s\n" "$ID" "$T_TITLE" "$s" "$T_PTS"
+    tot=$(awk -v a=$tot -v b=$s 'BEGIN{print a+b}'); max=$((max+T_PTS))
+  done
+  pct=$(awk -v t=$tot -v m=$max 'BEGIN{printf "%.0f",100*t/m}')
+  echo; echo "Total: $tot / $max  ($pct%)   exam pass mark: 66%"
+  if ((pct>=66)); then echo "${GREEN}PASS level${RST}"; else echo "${RED}Not yet - redo the red items${RST}"; fi
+}
+usage(){ cat <<Y
+${BLD}cka${RST} - local CKA practice lab
+  cka up | down | rebuild     start / delete / recreate the 3-node cluster
+  cka list                    all tasks, levels, points, your scores
+  cka start N                 prepare scenario N and show the task (also resets it)
+  cka task N                  show task text again
+  cka check N                 grade task N
+  cka solution N              show the reference solution
+  cka clean N                 remove scenario N
+  cka ssh cp|w1|w2            shell on a node (like 'ssh node01' in the exam)
+  cka mock [N]                timed mock exam with N random tasks (default 15 = 120 min)
+  cka timer | grade [all] | mock end
+Tip: every task writes files under /opt/cka/<N>/.  Cluster damaged? cka rebuild
+Y
+}
+case ${1:-help} in
+  up) cmd_up;; down) cmd_down;; rebuild) cmd_rebuild;; list|ls) cmd_list;;
+  start|reset) shift; cmd_start "$@";; task) shift; cmd_task "$@";; check) shift; cmd_check "$@";;
+  solution|sol) shift; cmd_solution "$@";; clean) shift; cmd_clean "$@";; ssh) shift; cmd_ssh "$@";;
+  mock) shift; cmd_mock "$@";; timer) cmd_timer;; grade) shift; cmd_grade "$@";; *) usage;;
+esac
